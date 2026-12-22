@@ -2,6 +2,7 @@
 """ptm-llama Gradio Space: instruction-tuned multi-PTM site prediction."""
 
 import json
+import math
 import os
 import re
 from typing import List, Optional, Tuple
@@ -40,8 +41,49 @@ DEFAULT_PTM = "Phosphorylation" if "Phosphorylation" in PTM_TYPES else PTM_TYPES
 
 BATCH_SIZE = 32
 
-ESMFOLD_API_URL = "https://api.esmatlas.com/foldSequence/v1/pdb/"
+# The legacy api.esmatlas.com/foldSequence endpoint is retired (HTTP 410).
+# Structure prediction now goes through Biohub ESMFold2, which needs a key.
+ESMFOLD_API_URL = "https://biohub.ai/api/v1/fold"
+ESMFOLD_MODEL = "esmfold2.1-fast"
 ESMFOLD_MAX_LENGTH = 400
+BIOHUB_API_KEY_ENV = "BIOHUB_API_KEY"
+
+# AlphaFold / ESM atom37 layout. Missing atoms are null/NaN in the fold response.
+_ATOM37_NAMES = [
+    "N", "CA", "C", "CB", "O", "CG", "CG1", "CG2", "OG", "OG1", "SG", "CD",
+    "CD1", "CD2", "ND1", "ND2", "OD1", "OD2", "SD", "CE", "CE1", "CE2", "CE3",
+    "NE", "NE1", "NE2", "OE1", "OE2", "CH2", "NH1", "NH2", "OH", "CZ", "CZ2",
+    "CZ3", "NZ", "OXT",
+]
+_ATOM37_INDEX = {name: i for i, name in enumerate(_ATOM37_NAMES)}
+_RESTYPE_1TO3 = {
+    "A": "ALA", "R": "ARG", "N": "ASN", "D": "ASP", "C": "CYS",
+    "Q": "GLN", "E": "GLU", "G": "GLY", "H": "HIS", "I": "ILE",
+    "L": "LEU", "K": "LYS", "M": "MET", "F": "PHE", "P": "PRO",
+    "S": "SER", "T": "THR", "W": "TRP", "Y": "TYR", "V": "VAL",
+}
+_RESIDUE_ATOMS = {
+    "A": {"C", "CA", "CB", "N", "O"},
+    "R": {"C", "CA", "CB", "CG", "CD", "CZ", "N", "NE", "O", "NH1", "NH2"},
+    "D": {"C", "CA", "CB", "CG", "N", "O", "OD1", "OD2"},
+    "N": {"C", "CA", "CB", "CG", "N", "ND2", "O", "OD1"},
+    "C": {"C", "CA", "CB", "N", "O", "SG"},
+    "E": {"C", "CA", "CB", "CG", "CD", "N", "O", "OE1", "OE2"},
+    "Q": {"C", "CA", "CB", "CG", "CD", "N", "NE2", "O", "OE1"},
+    "G": {"C", "CA", "N", "O"},
+    "H": {"C", "CA", "CB", "CG", "CD2", "CE1", "N", "ND1", "NE2", "O"},
+    "I": {"C", "CA", "CB", "CG1", "CG2", "CD1", "N", "O"},
+    "L": {"C", "CA", "CB", "CG", "CD1", "CD2", "N", "O"},
+    "K": {"C", "CA", "CB", "CG", "CD", "CE", "N", "NZ", "O"},
+    "M": {"C", "CA", "CB", "CG", "CE", "N", "O", "SD"},
+    "F": {"C", "CA", "CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ", "N", "O"},
+    "P": {"C", "CA", "CB", "CG", "CD", "N", "O"},
+    "S": {"C", "CA", "CB", "N", "O", "OG"},
+    "T": {"C", "CA", "CB", "CG2", "N", "O", "OG1"},
+    "W": {"C", "CA", "CB", "CG", "CD1", "CD2", "CE2", "CE3", "CZ2", "CZ3", "CH2", "N", "NE1", "O"},
+    "Y": {"C", "CA", "CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ", "N", "O", "OH"},
+    "V": {"C", "CA", "CB", "CG1", "CG2", "N", "O"},
+}
 
 _SITE_RE = re.compile(r"^([A-Z])(\d+)$")
 _SITES_RE = re.compile(r"Sites=<([^>]*)>")
@@ -169,20 +211,136 @@ def run_inference(sequence: str, ptm_type: str) -> List[str]:
     return sites
 
 
-def get_pdb_from_esmfold(sequence: str) -> Optional[str]:
-    """Predict 3D structure via the ESMFold public API and return the PDB string."""
+def _finite_xyz(atom) -> Optional[Tuple[float, float, float]]:
+    """Return XYZ floats, or None if the atom37 slot is missing."""
+    if atom is None or not isinstance(atom, (list, tuple)) or len(atom) != 3:
+        return None
+    try:
+        x, y, z = float(atom[0]), float(atom[1]), float(atom[2])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+        return None
+    return x, y, z
+
+
+def _pdb_atom_name(name: str) -> str:
+    """Format an atom name for PDB columns 13-16."""
+    if len(name) >= 4:
+        return name[:4]
+    return f" {name:<3}"
+
+
+def _pdb_element(name: str) -> str:
+    """Infer the element symbol from an atom37 name."""
+    return f"{name[0]:>2}"
+
+
+def _plddt_scale(plddt: Optional[list]) -> float:
+    """Return 100 if pLDDT looks 0-1, else 1 so 0-100 values stay unchanged."""
+    if not plddt:
+        return 1.0
+    finite = []
+    for value in plddt:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            finite.append(number)
+    if finite and max(finite) <= 1.5:
+        return 100.0
+    return 1.0
+
+
+def _plddt_bfactor(plddt: Optional[list], index: int, scale: float) -> float:
+    if not plddt or index >= len(plddt) or plddt[index] is None:
+        return 0.0
+    try:
+        value = float(plddt[index])
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return value * scale
+
+
+def atom37_to_pdb(sequence: str, coordinates, plddt: Optional[list] = None) -> str:
+    """Convert an ESM atom37 coordinate array into a PDB string for 3Dmol.js."""
+    if coordinates is None:
+        raise ValueError("Fold response did not include coordinates.")
+    if len(coordinates) != len(sequence):
+        raise ValueError(
+            f"Coordinate length {len(coordinates)} does not match sequence length {len(sequence)}."
+        )
+
+    lines: List[str] = []
+    atom_serial = 1
+    plddt_scale = _plddt_scale(plddt)
+    for i, aa in enumerate(sequence):
+        resname = _RESTYPE_1TO3.get(aa)
+        allowed = _RESIDUE_ATOMS.get(aa)
+        if resname is None or allowed is None:
+            continue
+        residue_coords = coordinates[i]
+        bfactor = _plddt_bfactor(plddt, i, plddt_scale)
+        for atom_name in _ATOM37_NAMES:
+            if atom_name not in allowed:
+                continue
+            xyz = _finite_xyz(residue_coords[_ATOM37_INDEX[atom_name]])
+            if xyz is None:
+                continue
+            x, y, z = xyz
+            lines.append(
+                f"ATOM  {atom_serial:5d} {_pdb_atom_name(atom_name)} {resname:>3} A"
+                f"{i + 1:4d}    {x:8.3f}{y:8.3f}{z:8.3f}  1.00{bfactor:6.2f}          "
+                f"{_pdb_element(atom_name)}"
+            )
+            atom_serial += 1
+    if not lines:
+        raise ValueError("Fold response contained no usable atom coordinates.")
+    last_resname = _RESTYPE_1TO3.get(sequence[-1], "UNK")
+    lines.append(f"TER   {atom_serial:5d}      {last_resname:>3} A{len(sequence):4d}")
+    lines.append("END")
+    return "\n".join(lines) + "\n"
+
+
+def get_pdb_from_esmfold(sequence: str) -> Tuple[Optional[str], Optional[str]]:
+    """Predict 3D structure via Biohub ESMFold2 and return (pdb, error_reason)."""
+    api_key = os.environ.get(BIOHUB_API_KEY_ENV, "").strip()
+    if not api_key:
+        reason = (
+            "Structure prediction needs a Biohub API key. Set the "
+            f"{BIOHUB_API_KEY_ENV} Space secret and try again."
+        )
+        print(f"ESMFold2 API error: missing {BIOHUB_API_KEY_ENV}")
+        return None, reason
+
     try:
         response = requests.post(
             ESMFOLD_API_URL,
-            data=sequence,
-            headers={"Content-Type": "text/plain"},
-            timeout=120,
+            json={"model": ESMFOLD_MODEL, "sequence": sequence},
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            timeout=180,
         )
+        if response.status_code == 401:
+            reason = "Biohub rejected the API key. Check the BIOHUB_API_KEY Space secret."
+            print(f"ESMFold2 API error: {response.status_code} {response.text[:300]}")
+            return None, reason
         response.raise_for_status()
-        return response.text
+        payload = response.json()
+        pdb = atom37_to_pdb(sequence, payload.get("coordinates"), payload.get("plddt"))
+        return pdb, None
     except Exception as e:
-        print(f"ESMFold API error: {e}")
-        return None
+        print(f"ESMFold2 API error: {e}")
+        return None, (
+            "The ESMFold2 structure prediction service is currently unavailable. "
+            "Please try again later."
+        )
 
 
 # Stock Gradio Default with no custom palette. Space Grotesk is a modern
@@ -498,7 +656,7 @@ def predict_ptm_sites(sequence: str, ptm_type: str):
     """Orchestrator: sanitize sequence, run PTM prediction, render sites + 3D viewer.
 
     Implemented as a generator so the UI can stream visible loading states
-    between phases (site prediction on GPU, then ESMFold structure).
+    between phases (site prediction on GPU, then ESMFold2 structure).
     """
     if not sequence or not sequence.strip():
         yield (
@@ -537,7 +695,7 @@ def predict_ptm_sites(sequence: str, ptm_type: str):
     if len(clean_seq) > ESMFOLD_MAX_LENGTH:
         structure_html = _structure_unavailable_html(
             clean_seq, sites,
-            f"Sequence too long for ESMFold structure prediction "
+            f"Sequence too long for ESMFold2 structure prediction "
             f"({len(clean_seq)} residues, max {ESMFOLD_MAX_LENGTH}).",
         )
         yield sites_html, structure_html
@@ -546,18 +704,20 @@ def predict_ptm_sites(sequence: str, ptm_type: str):
     yield (
         sites_html,
         _status_html(
-            "Predicting 3D structure with ESMFold…",
-            f"{len(clean_seq)} residues via the public ESMFold API.",
+            "Predicting 3D structure with ESMFold2…",
+            f"{len(clean_seq)} residues via the Biohub ESMFold2 API.",
         ),
     )
-    pdb = get_pdb_from_esmfold(clean_seq)
+    pdb, fold_error = get_pdb_from_esmfold(clean_seq)
     if pdb:
         structure_html = create_3dmol_html(pdb, clean_seq, sites, ptm_type)
     else:
         structure_html = _structure_unavailable_html(
             clean_seq, sites,
-            "The ESMFold structure prediction service is currently unavailable. "
-            "Please try again later.",
+            fold_error or (
+                "The ESMFold2 structure prediction service is currently unavailable. "
+                "Please try again later."
+            ),
         )
     yield sites_html, structure_html
 
@@ -633,10 +793,10 @@ with gr.Blocks(
             )
 
         with gr.Column(scale=3):
-            output_structure = gr.HTML(label="3D structure (ESMFold)")
+            output_structure = gr.HTML(label="3D structure (ESMFold2)")
             gr.Markdown(
-                f"Structure predicted on demand via the "
-                f"[ESMFold API](https://esmatlas.com/about) for sequences "
+                f"Structure predicted on demand via "
+                f"[ESMFold2](https://docs.biohub.ai/models/esmfold2) for sequences "
                 f"≤ {ESMFOLD_MAX_LENGTH} residues. Model weights: "
                 f"[{MODEL_REPO}]({MODEL_URL})."
             )

@@ -2,7 +2,7 @@
 
 **ptm-llama** is an instruction-tuned protein language model that predicts post-translational modification (PTM) sites from primary sequence. Built on [ProLLaMA Stage 1](https://huggingface.co/GreatCaptainNemo/ProLLaMA_Stage_1) with a single LoRA adapter, it jointly handles **methylation**, **phosphorylation**, and **ubiquitination** — the PTM type is selected only through the natural-language instruction at inference time, with no task-specific classification heads.
 
-Weights, calibrated thresholds, and full metrics live on [Hugging Face](https://huggingface.co/jbenbudd/ptm-llama). An interactive demo (sequence → sites + optional 3D structure) is available as a [Hugging Face Space](https://huggingface.co/spaces/jbenbudd/ptm-llama). Training and evaluation are implemented in `training/train_ptm_llama.ipynb` and `evaluation/evaluate_ptm_llama.ipynb`.
+Weights, calibrated thresholds, and full metrics live on [Hugging Face](https://huggingface.co/jbenbudd/ptm-llama). An interactive demo (sequence → sites + optional 3D structure) is available as a [Hugging Face Space](https://huggingface.co/spaces/jbenbudd/ptm-llama). The Space folds sequences with [ESMFold2](https://docs.biohub.ai/models/esmfold2) and needs a `BIOHUB_API_KEY` secret. Training and evaluation are implemented in `training/train_ptm_llama.ipynb` and `evaluation/evaluate_ptm_llama.ipynb`.
 
 ## Architecture
 
@@ -115,7 +115,7 @@ A **cross-instruction ablation** asks whether the prompt actually steers the mod
 ```text
 training/train_ptm_llama.ipynb      # LoRA SFT, merge, Hub upload
 evaluation/evaluate_ptm_llama.ipynb # calibrate, test, ablation, model card
-app.py                              # Gradio Space (consensus inference + ESMFold view)
+app.py                              # Gradio Space (consensus inference + ESMFold2 view)
 datasets/                           # site-level source CSV (not in git)
 figures/                            # paper-facing figures
 ```
